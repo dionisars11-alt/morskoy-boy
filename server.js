@@ -1,3 +1,4 @@
+
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -9,138 +10,210 @@ const io = new Server(server);
 app.use(express.static("public"));
 
 const rooms = new Map();
-const SIZE = 10;
 
-function makeFleet() {
-  const ships = [4, 3, 3, 2, 2, 2, 1, 1, 1, 1];
-  const board = Array.from({ length: SIZE }, () => Array(SIZE).fill(false));
+function createFleet() {
+  return [5, 4, 3, 3, 2];
+}
 
-  function canPlace(x, y, len, horizontal) {
-    for (let i = 0; i < len; i++) {
-      const xx = x + (horizontal ? i : 0);
-      const yy = y + (horizontal ? 0 : i);
-      if (xx >= SIZE || yy >= SIZE || board[yy][xx]) return false;
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = xx + dx, ny = yy + dy;
-          if (nx >= 0 && nx < SIZE && ny >= 0 && ny < SIZE && board[ny][nx]) return false;
-        }
-      }
-    }
-    return true;
-  }
+function createBoard() {
+  return Array.from({ length: 10 }, () => Array(10).fill(""));
+}
 
-  for (const len of ships) {
+function randomFleet() {
+  const board = createBoard();
+  const ships = createFleet();
+
+  for (const size of ships) {
     let placed = false;
-    for (let tries = 0; tries < 500 && !placed; tries++) {
+
+    while (!placed) {
       const horizontal = Math.random() < 0.5;
-      const x = Math.floor(Math.random() * SIZE);
-      const y = Math.floor(Math.random() * SIZE);
-      if (!canPlace(x, y, len, horizontal)) continue;
-      for (let i = 0; i < len; i++) {
-        board[y + (horizontal ? 0 : i)][x + (horizontal ? i : 0)] = true;
+      const row = Math.floor(Math.random() * 10);
+      const col = Math.floor(Math.random() * 10);
+
+      const cells = [];
+
+      for (let i = 0; i < size; i++) {
+        const r = row + (horizontal ? 0 : i);
+        const c = col + (horizontal ? i : 0);
+
+        if (r >= 10 || c >= 10) break;
+        cells.push([r, c]);
       }
+
+      if (cells.length !== size) continue;
+
+      const valid = cells.every(([r, c]) => {
+        for (let dr = -1; dr <= 1; dr++) {
+          for (let dc = -1; dc <= 1; dc++) {
+            const nr = r + dr;
+            const nc = c + dc;
+
+            if (
+              nr >= 0 && nr < 10 &&
+              nc >= 0 && nc < 10 &&
+              board[nr][nc] === "S"
+            ) return false;
+          }
+        }
+        return true;
+      });
+
+      if (!valid) continue;
+
+      cells.forEach(([r, c]) => board[r][c] = "S");
       placed = true;
     }
   }
+
   return board;
+}
+
+function makePlayer(socket, name) {
+  return {
+    id: socket.id,
+    name: String(name || "Игрок").slice(0, 18),
+    board: randomFleet(),
+    shots: createBoard(),
+    ready: true
+  };
+}
+
+function getRoomFor(socket) {
+  for (const room of rooms.values()) {
+    if (room.players.some(p => p.id === socket.id)) return room;
+  }
+  return null;
 }
 
 function publicState(room) {
   return {
-    players: room.players.map(p => ({ name: p.name, ready: true })),
-    currentTurn: room.currentTurn,
-    shots: room.shots,
+    code: room.code,
+    players: room.players.map(p => ({
+      name: p.name,
+      ready: p.ready
+    })),
+    started: room.started,
+    turn: room.turn,
     winner: room.winner
   };
 }
 
 function sendState(room) {
-  room.players.forEach((p, index) => {
-    const opponent = room.players[1 - index];
-    io.to(p.id).emit("gameState", {
+  room.players.forEach(p => {
+    io.to(p.id).emit("roomState", {
       ...publicState(room),
-      yourIndex: index,
-      ownBoard: room.boards[index],
-      enemyShots: room.enemyShots[index],
-      enemyName: opponent ? opponent.name : null
+      yourTurn: room.players[room.turn]?.id === p.id,
+      opponent: room.players.find(x => x.id !== p.id)?.name || null
     });
   });
 }
 
-function roomCode() {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let code = "";
-  for (let i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
-  return code;
-}
-
 io.on("connection", socket => {
-  socket.on("createRoom", ({ name }, callback) => {
-    let code;
-    do { code = roomCode(); } while (rooms.has(code));
+  socket.on("createRoom", name => {
+    const code = Math.random().toString(36).slice(2, 7).toUpperCase();
+
     const room = {
-      players: [{ id: socket.id, name: String(name || "Игрок 1").slice(0, 18) }],
-      boards: [makeFleet()],
-      enemyShots: [[], []],
-      shots: [],
-      currentTurn: 0,
+      code,
+      players: [makePlayer(socket, name)],
+      started: false,
+      turn: 0,
       winner: null
     };
+
     rooms.set(code, room);
     socket.join(code);
-    callback({ ok: true, code });
+    socket.emit("roomCreated", { code });
     sendState(room);
   });
 
-  socket.on("joinRoom", ({ code, name }, callback) => {
+  socket.on("joinRoom", ({ code, name }) => {
     code = String(code || "").trim().toUpperCase();
     const room = rooms.get(code);
-    if (!room) return callback({ ok: false, error: "Комната не найдена. Проверь код." });
-    if (room.players.length >= 2) return callback({ ok: false, error: "В комнате уже два игрока." });
-    room.players.push({ id: socket.id, name: String(name || "Игрок 2").slice(0, 18) });
-    room.boards.push(makeFleet());
+
+    if (!room) {
+      socket.emit("gameError", "Комната не найдена");
+      return;
+    }
+
+    if (room.players.length >= 2 || room.started) {
+      socket.emit("gameError", "Комната уже заполнена");
+      return;
+    }
+
+    room.players.push(makePlayer(socket, name));
     socket.join(code);
-    socket.data.roomCode = code;
-    room.players[0].roomCode = code;
-    callback({ ok: true, code });
     sendState(room);
   });
 
-  socket.on("fire", ({ x, y }) => {
-    const code = socket.data.roomCode || [...rooms.entries()].find(([, r]) => r.players.some(p => p.id === socket.id))?.[0];
-    const room = rooms.get(code);
-    if (!room || room.players.length !== 2 || room.winner) return;
-    const index = room.players.findIndex(p => p.id === socket.id);
-    if (index !== room.currentTurn) return;
-    if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || x >= SIZE || y < 0 || y >= SIZE) return;
-    if (room.shots.some(s => s.by === index && s.x === x && s.y === y)) return;
+  socket.on("startGame", () => {
+    const room = getRoomFor(socket);
+    if (!room || room.players.length !== 2) return;
 
-    const hit = room.boards[1 - index][y][x];
-    room.shots.push({ by: index, x, y, hit });
-    room.enemyShots[1 - index].push({ x, y, hit });
+    room.started = true;
+    room.turn = 0;
+    sendState(room);
+  });
 
-    const hitCount = room.shots.filter(s => s.by === index && s.hit).length;
-    if (hitCount >= 20) room.winner = index;
-    else if (!hit) room.currentTurn = 1 - index;
+  socket.on("shoot", ({ row, col }) => {
+    const room = getRoomFor(socket);
+    if (!room || !room.started || room.winner) return;
+
+    const player = room.players[room.turn];
+    if (player.id !== socket.id) return;
+
+    row = Number(row);
+    col = Number(col);
+
+    if (
+      !Number.isInteger(row) || !Number.isInteger(col) ||
+      row < 0 || row > 9 || col < 0 || col > 9
+    ) return;
+
+    const opponent = room.players.find(p => p.id !== socket.id);
+    if (player.shots[row][col]) return;
+
+    const hit = opponent.board[row][col] === "S";
+
+    player.shots[row][col] = hit ? "H" : "M";
+
+    if (hit) {
+      opponent.board[row][col] = "X";
+
+      const remaining = opponent.board.flat().filter(x => x === "S").length;
+      if (remaining === 0) room.winner = player.id;
+    }
+
+    io.to(player.id).emit("shotResult", {
+      row, col, hit
+    });
+
+    io.to(opponent.id).emit("incomingShot", {
+      row, col, hit
+    });
+
+    if (!hit && !room.winner) {
+      room.turn = room.players.findIndex(p => p.id !== socket.id);
+    }
 
     sendState(room);
   });
 
   socket.on("disconnect", () => {
-    for (const [code, room] of rooms.entries()) {
-      const index = room.players.findIndex(p => p.id === socket.id);
-      if (index !== -1) {
-        room.players.splice(index, 1);
-        if (room.players.length === 0) rooms.delete(code);
-        else {
-          io.to(room.players[0].id).emit("opponentLeft");
-          rooms.delete(code);
-        }
+    const room = getRoomFor(socket);
+    if (!room) return;
+
+    room.players.forEach(p => {
+      if (p.id !== socket.id) {
+        io.to(p.id).emit("opponentLeft");
       }
-    }
+    });
+
+    rooms.delete(room.code);
   });
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`Server started on ${PORT}`));
+server.listen(PORT, () => {
+  console.log(`Морской бой запущен на порту ${PORT}`);
+});
