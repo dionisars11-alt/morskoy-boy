@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Морской бой онлайн</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d1424;color:#eef4ff;font-family:Arial,sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px}h1{text-align:center;margin:8px 0 22px}
+.panel{background:#172238;border:1px solid #2b3c5a;border-radius:16px;padding:18px;margin:14px 0}
+input,button{font-size:16px;border-radius:10px;padding:12px;border:0}
+input{background:#0d1424;color:white;border:1px solid #425575;max-width:100%;width:100%;margin:7px 0}
+button{background:#6d5dfc;color:white;font-weight:bold;margin:5px 4px 5px 0;cursor:pointer}
+button.secondary{background:#30415f}.hidden{display:none}.muted{color:#aab8d0}
+.boards{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.board{display:grid;grid-template-columns:repeat(10,1fr);gap:3px;margin-top:10px}
+.cell{aspect-ratio:1;background:#294668;border:0;border-radius:4px;padding:0;min-width:0}
+.cell.ship{background:#657b98}.cell.hit{background:#e65d65}.cell.miss{background:#dce7f3}
+.cell:disabled{cursor:default;opacity:1}.status{font-weight:bold;min-height:24px}
+@media(max-width:600px){.boards{grid-template-columns:1fr}.panel{padding:13px}}
+</style>
+</head>
+<body>
+<main>
+<h1>⚓ Морской бой</h1>
+<section id="lobby" class="panel">
+<p class="muted">Придумай ник и создай комнату или введи код друга.</p>
+<label>Твой ник</label><input id="nickname" maxlength="18" placeholder="Например, Капитан">
+<button id="create">Создать комнату</button>
+<hr style="border-color:#30415f;margin:18px 0">
+<label>Код комнаты</label><input id="roomCode" maxlength="5" placeholder="Например, A2BCD">
+<button id="join">Войти в комнату</button>
+<p id="message" class="status"></p>
+</section>
+<section id="game" class="hidden">
+<div class="panel">
+<div id="roomInfo"></div><div id="status" class="status"></div>
+<button class="secondary" id="copy">Скопировать код комнаты</button>
+</div>
+<div class="boards">
+<div class="panel"><h3>Твоё поле</h3><div id="ownBoard" class="board"></div></div>
+<div class="panel"><h3 id="enemyTitle">Поле соперника</h3><div id="enemyBoard" class="board"></div></div>
+</div>
+</section>
+</main>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const socket = io();
+const $ = id => document.getElementById(id);
+let code = "", myIndex = -1, state = null;
+function nick(){ return $("nickname").value.trim() || "Игрок"; }
+function showError(msg){ $("message").textContent = msg; }
+$("create").onclick = () => {
+  socket.emit("createRoom", {name:nick()}, result => {
+    if(!result.ok) return showError(result.error);
+    code=result.code; $("lobby").classList.add("hidden"); $("game").classList.remove("hidden");
+    $("roomInfo").textContent="Код комнаты: "+code+" — отправь его другу";
+  });
+};
+$("join").onclick = () => {
+  socket.emit("joinRoom", {code:$("roomCode").value, name:nick()}, result => {
+    if(!result.ok) return showError(result.error);
+    code=result.code; $("lobby").classList.add("hidden"); $("game").classList.remove("hidden");
+    $("roomInfo").textContent="Комната: "+code;
+  });
+};
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(code); $("status").textContent="Код скопирован!"; }
+  catch { $("status").textContent="Код комнаты: "+code; }
+};
+function drawBoard(target, board, clickable){
+  const root=$(target); root.innerHTML="";
+  for(let y=0;y<10;y++) for(let x=0;x<10;x++){
+    const b=document.createElement("button"); b.className="cell";
+    const ownShip=board && board[y] && board[y][x];
+    if(target==="ownBoard" && ownShip) b.classList.add("ship");
+    const shots=target==="ownBoard" ? (state?.enemyShots||[]) : (state?.shots||[]).filter(s=>s.by===myIndex);
+    const shot=shots.find(s=>s.x===x && s.y===y);
+    if(shot) b.classList.add(shot.hit?"hit":"miss");
+    b.disabled=!clickable || !!shot;
+    if(clickable) b.onclick=()=>socket.emit("fire",{x,y});
+    root.appendChild(b);
+  }
+}
+socket.on("gameState", s => {
+  state=s; myIndex=s.yourIndex;
+  $("roomInfo").textContent="Комната: "+code+" | Ты: "+(s.players[myIndex]?.name||"Игрок")+" | Соперник: "+(s.enemyName||"ожидаем...");
+  if(s.players.length<2) $("status").textContent="Ждём второго игрока. Отправь ему код комнаты.";
+  else if(s.winner!==null) $("status").textContent=s.winner===myIndex?"🏆 Ты победил!":"Соперник победил.";
+  else $("status").textContent=s.currentTurn===myIndex?"Твой ход — стреляй по полю соперника.":"Ход соперника.";
+  drawBoard("ownBoard",s.ownBoard,false);
+  drawBoard("enemyBoard",null,s.players.length===2 && s.currentTurn===myIndex && s.winner===null);
+});
+socket.on("opponentLeft",()=>{$("status").textContent="Соперник вышел. Создай новую комнату.";});
+</script>
+</body>
+</html>
